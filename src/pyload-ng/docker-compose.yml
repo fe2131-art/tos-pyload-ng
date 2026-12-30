@@ -1,0 +1,207 @@
+# ============================================================
+# pyload-ng 0.5.0 for TOS 7 (#1144)
+# - Upstream: https://github.com/pyload/pyload
+#   (AGPL-3.0, see upstream-LICENSE.txt; GitHub API says
+#   NOASSERTION, the LICENSE.md text itself settles it.
+#   The upstream README badge and the linuxserver OCI
+#   label say GPL-3.0-only, but the LICENSE.md text is
+#   AGPL-3.0 and governs.)
+#   Image definition: https://github.com/linuxserver/docker-pyload-ng
+#   (linuxserver/docker-pyload-ng is archived: false).
+# - Image: linuxserver/pyload-ng:0.5.0 on Docker Hub.
+#   Measured via the Hub + registry APIs on 2026-12-31: amd64
+#   168,960,789 B
+#   sha256:4900f3475f04eaa7d10f819c55c0d5bd995298ba917a9d4a53778a005de225dd,
+#   arm64 165,914,666 B
+#   sha256:2115e5ca55b8c1912dcb851ac0ad8d382128812d1cb1964118a07d3cecdf0db3;
+#   manifest index sha256:c8b5e908760d0b596049cfa426fd3e161e6b8a4248d9bc6b7bb6109cda06f896.
+#   The version tag 0.5.0 is pinned; latest is prohibited.
+#   The packaged build is 0.5.0b3.dev102-ls270: there is no
+#   formal upstream 0.5.0 release/tag (latest release v0.4.20,
+#   develop VERSION is 0.5.0b3); the linuxserver 0.5.0 tag
+#   packages beta code (image label build_version).
+#   The Umbrel compose pins an older build digest
+#   (sha256:8505c2a9..., ls261); this package uses the
+#   current Hub tag instead.
+# - License: AGPL-3.0 per the upstream LICENSE.md.
+# - Single container, one published port: WebUI on 8000 inside,
+#   19769 on the NAS. The Click'n'Load port 9666 is NOT
+#   published (optional per the linuxserver README; the WebUI
+#   does not need it).
+# - Data: /config holds settings/pyload.cfg, data/pyload.db
+#   (SQLite: users/packages/links/storage/apikeys) and
+#   .pyload-password; /downloads holds the downloaded files.
+#   Both live under the app data folder.
+# - Non-root: the stock entrypoint is s6-overlay /init. The
+#   image runs as root, does lsiown chown in its oneshot init
+#   and drops to abc via s6-setuidgid in its service, so stock
+#   /init cannot run as uid 1000 (same shape as deluge #1013:
+#   s6 needs /run writable by the container user). This
+#   package therefore uses an inline entrypoint that bypasses
+#   /init entirely and runs pyload directly (same bridge
+#   pattern as deluge #1013, boot-checked): CONFIG_DIR probe
+#   (D18 live-dir fallback) -> copy /defaults/pyload.cfg if
+#   missing -> first-start random admin password, pre-seeded
+#   into data/pyload.db (PBKDF2-HMAC-SHA256, same computation
+#   as upstream _salted_password) -> exec pyload as uid 1000.
+#   The boot check tries the stock /init +
+#   LSIO_NON_ROOT_USER=1 first (Phase A); if it works without
+#   tmpfs, the package may switch to Option A.
+# - Secrets (F10): no literal secret is baked into this file.
+#   The admin password is generated once per instance into
+#   /config/.pyload-password (mode 600) and its PBKDF2 hash
+#   into /config/data/pyload.db (mode 600); the well-known
+#   default pyload/pyload (upstream Core._init_database
+#   add_user on a new DB) never remains on a fresh install.
+#   On upgrade from an existing pyload.db the password is
+#   kept as-is (no regeneration) and the user is told to
+#   change it in Settings -> Users.
+# - Ports (F8): only 8000 is published. 9666 is needed only
+#   for the Click'n'Load browser extension, not for the WebUI.
+# - External connections (C8, core function, not telemetry):
+#   downloads connect to file hosters and direct links only
+#   when the user adds a download; hoster accounts are an
+#   optional premium feature and free downloads work without
+#   one. pyLoad holds no link index and provides no indexed
+#   content itself. No telemetry; the UpdateManager addon is
+#   disabled by default, so there is no update check.
+# - /tmp is intentionally NOT bind-mounted: the image's own
+#   /tmp stays writable for the live-dir fallback even if a
+#   TOS /tmp volume were root-owned in the review lab.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: linuxserver/pyload-ng:0.5.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    environment:
+      - TZ=UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/config:/config
+      - /Volume1/DockerAppData/__APP_ID__/downloads:/downloads
+    ports:
+      - "19769:8000"
+    # Inline entrypoint (boot-checked runtime text, see
+    # research/terramaster-apps-1144.md section 4).
+    # Runs as uid 1000. Replaces the stock s6 /init, which
+    # needs /run writable by the container user and does
+    # root-only steps (lsiown chown, s6-setuidgid abc).
+    # In this block, $$ is a literal dollar (TOS interpolation).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        #!/bin/sh
+        # pyload-ng 0.5.0 inline entrypoint.
+        # Mirrors the stock order (init-pyload-config, then
+        # svc-pyload) minus the root-only steps (lsiown chown,
+        # s6-setuidgid abc, s6-notifyoncheck).
+        # WRAPPER-BEGIN
+        set -eu
+        export TZ=UTC
+        # CONFIG_DIR / DL_DIR probe: the review lab creates
+        # appdata root-owned (D18 pattern), so fall back to a
+        # live dir under /tmp when a mount is not writable.
+        # On a normal install /config and /downloads are used.
+        if touch /config/.wprobe 2>/dev/null; then
+          rm -f /config/.wprobe
+          EFF_CONFIG_DIR=/config
+        else
+          EFF_CONFIG_DIR=/tmp/pyload-live/config
+          mkdir -p "$$EFF_CONFIG_DIR"
+          # Take in readable existing settings first, so an
+          # upgrade keeps its config and password. cp copies
+          # the file only, so re-add write permission right
+          # after (HabitTrove trap: a 555 source would make
+          # the live dir read-only).
+          for f in settings/pyload.cfg data/pyload.db .pyload-password; do
+            if [ -r "/config/$$f" ] && [ ! -e "$$EFF_CONFIG_DIR/$$f" ]; then
+              mkdir -p "$$EFF_CONFIG_DIR/$$(dirname "$$f")"
+              cp "/config/$$f" "$$EFF_CONFIG_DIR/$$f"
+            fi
+          done
+          chmod -R u+w "$$EFF_CONFIG_DIR"
+          chmod 600 "$$EFF_CONFIG_DIR/data/pyload.db" 2>/dev/null || true
+          chmod 600 "$$EFF_CONFIG_DIR/.pyload-password" 2>/dev/null || true
+          echo "WARNING: /config is not writable; using live dir $$EFF_CONFIG_DIR (data is not persisted)" >&2
+        fi
+        if touch /downloads/.wprobe 2>/dev/null; then
+          rm -f /downloads/.wprobe
+          EFF_DL_DIR=/downloads
+        else
+          EFF_DL_DIR=/tmp/pyload-live/downloads
+          mkdir -p "$$EFF_DL_DIR"
+          echo "WARNING: /downloads is not writable; using live dir $$EFF_DL_DIR (downloads are not persisted)" >&2
+        fi
+        export EFF_CONFIG_DIR EFF_DL_DIR
+        export HOME="$$EFF_CONFIG_DIR"
+        mkdir -p "$$EFF_CONFIG_DIR/settings" "$$EFF_CONFIG_DIR/data" "$$EFF_DL_DIR"
+        # Stock init-pyload-config copies the default
+        # pyload.cfg when none exists; do the same.
+        if [ ! -f "$$EFF_CONFIG_DIR/settings/pyload.cfg" ]; then
+          cp -n /defaults/pyload.cfg "$$EFF_CONFIG_DIR/settings/pyload.cfg"
+        fi
+        # First-start admin password: the upstream default is
+        # the well-known pyload/pyload (Core._init_database
+        # add_user on a new DB). Pre-seed the users table
+        # instead, so the default never remains on a fresh
+        # install. Only when data/pyload.db does not exist yet
+        # (upgrades keep their password). The password is
+        # generated and hashed inside python, so it never
+        # appears in shell variables or argv; it is stored in
+        # .pyload-password (600) and as a PBKDF2-HMAC-SHA256
+        # hash (100000 iterations, same computation as
+        # upstream _salted_password) in pyload.db (600).
+        PYLOAD_TEST_PORT="$${PYLOAD_TEST_PORT:-}"
+        export PYLOAD_TEST_PORT
+        python3 -c "import hashlib, os, secrets, sqlite3, sys; cfg = os.environ['EFF_CONFIG_DIR']; pwfile = os.path.join(cfg, '.pyload-password'); dbpath = os.path.join(cfg, 'data', 'pyload.db'); pw = None
+        if os.path.isfile(pwfile):
+            pw = open(pwfile).read().strip()
+        elif os.path.isfile(dbpath):
+            print('WARNING: existing pyload.db without .pyload-password; keeping existing password (change it in Settings -> Users)', file=sys.stderr)
+        else:
+            pw = secrets.token_hex(12)
+            fd = os.open(pwfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.write(fd, (pw + chr(10)).encode())
+            os.close(fd)
+        if pw is not None and not os.path.isfile(dbpath):
+            salt = os.urandom(16).hex()
+            dk = hashlib.pbkdf2_hmac('sha256', pw.encode(), bytes.fromhex(salt), 100000, dklen=32)
+            stored = salt + dk.hex()
+            con = sqlite3.connect(dbpath)
+            con.execute('CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY AUTOINCREMENT, \"name\" TEXT NOT NULL, \"email\" TEXT DEFAULT \"\" NOT NULL, \"password\" TEXT NOT NULL, \"role\" INTEGER DEFAULT 0 NOT NULL, \"permission\" INTEGER DEFAULT 0 NOT NULL, \"template\" TEXT DEFAULT \"default\" NOT NULL)')
+            con.execute('INSERT INTO users (name, password, role, permission) VALUES (?, ?, ?, ?)', ('pyload', stored, 0, 0))
+            con.commit()
+            con.close()
+            os.chmod(dbpath, 0o600)"
+        # Test-port override (harness only): rewrite the
+        # webui port in the effective pyload.cfg. The package
+        # itself stays on 8000 when PYLOAD_TEST_PORT is unset.
+        if [ -n "$$PYLOAD_TEST_PORT" ]; then
+          python3 -c "import os, re, sys; cfg = os.environ['EFF_CONFIG_DIR']; port = os.environ['PYLOAD_TEST_PORT']; p = os.path.join(cfg, 'settings', 'pyload.cfg'); s = open(p).read(); m = re.search(r'(?m)^webui - [^\n]*\n(?:[^\n]*\n)*?^[ \t]*int port : \"Port\" = (\d+)', s)
+        open(p, 'w').write(s[:m.start(1)] + port + s[m.end(1):]) if m else sys.exit('webui port line not found in pyload.cfg')"
+        fi
+        # Record the effective paths for diagnostics.
+        mkdir -p /tmp
+        printf 'config_dir=%s\ndl_dir=%s\n' "$$EFF_CONFIG_DIR" "$$EFF_DL_DIR" > /tmp/pyload-dirs
+        # Start the server in the foreground (same binary and
+        # flags as the stock s6 service definition, plus the
+        # LD_PRELOAD it sets).
+        exec env LD_PRELOAD=/lib/libgcompat.so.0 /lsiopy/bin/pyload --userdir "$$EFF_CONFIG_DIR" --storagedir "$$EFF_DL_DIR"
+        # WRAPPER-END
+    # Healthcheck: the image ships no HEALTHCHECK, so probe
+    # the WebUI login page (200 even logged out).
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/login', timeout=3)\" || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 19769
+    protocol: http
